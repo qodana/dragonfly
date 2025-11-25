@@ -1,0 +1,26 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "qodana",
+      "generator": "Ninja",
+      "binaryDir": "build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+		"CMAKE_C_COMPILER": "clang",
+		"CMAKE_CXX_COMPILER": "clang++",
+		"CMAKE_CXX_FLAGS": "-Wno-error=unused-command-line-argument",
+		"CMAKE_EXE_LINKER_FLAGS": "-lz -static-libstdc++ -static-libgcc",
+		"WITH_AWS": false,
+		"WITH_GCP": false,
+		"WITH_UNWIND": false,
+		"WITH_GPERF": false,
+		"WITH_ASAN": false,
+		"WITH_USAN": false,
+		"Boost_USE_STATIC_LIBS": true,
+		"OPENSSL_USE_STATIC_LIBS": true,
+		"ENABLE_GIT_VERSION": true
+      }
+    }
+  ]
+}

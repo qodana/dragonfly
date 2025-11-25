@@ -1,0 +1,8 @@
+profile:
+  name: qodana.recommended
+
+bootstrap: |
+  apt-get update
+  apt-get install -y libssl-dev bison ninja-build libunwind-dev libboost-context-dev autoconf-archive libtool cmake g++-11 bison zlib1g-dev
+cpp:
+  cmakePreset: qodana

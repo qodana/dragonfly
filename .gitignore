@@ -26,3 +26,6 @@ fuzz/corpus/
 
 # Valkey-search integration tests (synced from external repo)
 tests/dragonfly/valkey_search/integration/
+
+qodana/
+.env
