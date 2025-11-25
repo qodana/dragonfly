@@ -1,0 +1,639 @@
+// Copyright 2025, Roman Gershman.  All rights reserved.
+// See LICENSE for licensing terms.
+//
+
+#include "util/tls/tls_socket.h"
+
+#include <gmock/gmock.h>
+
+#include <algorithm>
+#include <thread>
+
+#include "absl/strings/str_cat.h"
+#include "base/gtest.h"
+#include "base/logging.h"
+#include "util/fiber_socket_base.h"
+#include "util/fibers/fibers.h"
+#include "util/fibers/synchronization.h"
+
+#ifdef __linux__
+#include "util/fibers/uring_proactor.h"
+#include "util/fibers/uring_socket.h"
+#endif
+#include "util/fibers/epoll_proactor.h"
+
+namespace util {
+namespace fb2 {
+
+constexpr uint32_t kRingDepth = 8;
+using namespace testing;
+
+#ifdef __linux__
+void InitProactor(ProactorBase* p) {
+  if (p->GetKind() == ProactorBase::IOURING) {
+    static_cast<UringProactor*>(p)->Init(0, kRingDepth);
+  } else {
+    static_cast<EpollProactor*>(p)->Init(0);
+  }
+}
+#else
+void InitProactor(ProactorBase* p) {
+  static_cast<EpollProactor*>(p)->Init(0);
+}
+#endif
+
+using namespace std;
+
+enum TlsContextRole { SERVER, CLIENT };
+
+SSL_CTX* CreateSslCntx(TlsContextRole role) {
+  std::string base_path = TEST_CERT_PATH;
+  std::string tls_key_file = absl::StrCat(base_path, "/server-key.pem");
+  std::string tls_key_cert = absl::StrCat(base_path, "/server-cert.pem");
+  std::string tls_ca_cert_file = absl::StrCat(base_path, "/ca-cert.pem");
+
+  SSL_CTX* ctx;
+
+  if (role == TlsContextRole::SERVER) {
+    ctx = SSL_CTX_new(TLS_server_method());
+    // TODO init those to build on ci
+  } else {
+    ctx = SSL_CTX_new(TLS_client_method());
+  }
+  unsigned mask = SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+
+  CHECK_EQ(1, SSL_CTX_use_PrivateKey_file(ctx, tls_key_file.c_str(), SSL_FILETYPE_PEM));
+  CHECK_EQ(1, SSL_CTX_use_certificate_chain_file(ctx, tls_key_cert.c_str()));
+  CHECK_EQ(1, SSL_CTX_load_verify_locations(ctx, tls_ca_cert_file.data(), nullptr));
+  CHECK_EQ(1, SSL_CTX_set_cipher_list(ctx, "DEFAULT"));
+
+  SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+  SSL_CTX_set_options(ctx, SSL_OP_DONT_INSERT_EMPTY_FRAGMENTS);
+  SSL_CTX_set_verify(ctx, mask, NULL);
+  SSL_CTX_set_dh_auto(ctx, 1);
+  return ctx;
+}
+
+class TlsSocketTest : public testing::TestWithParam<string_view> {
+ protected:
+  void SetUp() final;
+  void TearDown() final;
+
+  using IoResult = int;
+
+  unique_ptr<ProactorBase> proactor_;
+  thread proactor_thread_;
+  unique_ptr<FiberSocketBase> listen_socket_;
+  unique_ptr<tls::TlsSocket> server_socket_;
+  SSL_CTX* ssl_ctx_;
+
+  Fiber accept_fb_;
+  std::error_code accept_ec_;
+  FiberSocketBase::endpoint_type listen_ep_;
+};
+
+INSTANTIATE_TEST_SUITE_P(Engines, TlsSocketTest,
+                         testing::Values("epoll"
+#ifdef __linux__
+                                         ,
+                                         "uring"
+#endif
+                                         ),
+                         [](const auto& info) { return string(info.param); });
+
+void TlsSocketTest::SetUp() {
+#if __linux__
+  bool use_uring = GetParam() == "uring";
+  ProactorBase* proactor = nullptr;
+  if (use_uring)
+    proactor = new UringProactor;
+  else
+    proactor = new EpollProactor;
+#else
+  ProactorBase* proactor = new EpollProactor;
+#endif
+
+  proactor_thread_ = thread{[proactor] {
+    InitProactor(proactor);
+    proactor->Run();
+  }};
+
+  proactor_.reset(proactor);
+
+  error_code ec = proactor_->AwaitBrief([&] {
+    listen_socket_.reset(proactor_->CreateSocket());
+    return listen_socket_->Listen(0, 0);
+  });
+
+  CHECK(!ec);
+  listen_ep_ = listen_socket_->LocalEndpoint();
+
+  accept_fb_ = proactor_->LaunchFiber("AcceptFb", [this] {
+    auto accept_res = listen_socket_->Accept();
+    CHECK(accept_res) << "Accept error: " << accept_res.error();
+
+    FiberSocketBase* sock = *accept_res;
+    VLOG(1) << "Accepted connection " << sock->native_handle();
+
+    sock->SetProactor(proactor_.get());
+    sock->RegisterOnErrorCb([](uint32_t mask) { LOG(ERROR) << "Error mask: " << mask; });
+    server_socket_ = std::make_unique<tls::TlsSocket>(sock);
+    ssl_ctx_ = CreateSslCntx(SERVER);
+    server_socket_->InitSSL(ssl_ctx_);
+    auto tls_accept = server_socket_->Accept();
+    CHECK(accept_res) << "Tls Accept error: " << accept_res.error();
+  });
+}
+
+void TlsSocketTest::TearDown() {
+  VLOG(1) << "TearDown";
+
+  proactor_->Await([&] {
+    std::ignore = listen_socket_->Shutdown(SHUT_RDWR);
+    if (server_socket_) {
+      server_socket_->CancelOnErrorCb();
+      std::ignore = server_socket_->Close();
+    }
+  });
+
+  accept_fb_.JoinIfNeeded();
+
+  proactor_->Await([&] { std::ignore = listen_socket_->Close(); });
+
+  proactor_->Stop();
+  proactor_thread_.join();
+  proactor_.reset();
+
+  SSL_CTX_free(ssl_ctx_);
+}
+
+TEST_P(TlsSocketTest, ShortWrite) {
+  unique_ptr<tls::TlsSocket> client_sock;
+  {
+    SSL_CTX* ssl_ctx = CreateSslCntx(CLIENT);
+
+    proactor_->Await([&] {
+      client_sock.reset(new tls::TlsSocket(proactor_->CreateSocket()));
+      client_sock->InitSSL(ssl_ctx);
+    });
+    SSL_CTX_free(ssl_ctx);
+  }
+
+  error_code ec = proactor_->Await([&] {
+    LOG(INFO) << "Connecting to " << listen_ep_;
+    return client_sock->Connect(listen_ep_);
+  });
+  ASSERT_FALSE(ec) << ec.message();
+
+  auto client_fb = proactor_->LaunchFiber([&] {
+    uint8_t buf[256];
+    iovec iov{buf, sizeof(buf)};
+
+    client_sock->ReadSome(&iov, 1);
+  });
+
+  // Server side.
+  auto server_read_fb = proactor_->LaunchFiber([&] {
+    // This read actually causes the fiber to flush pending writes and preempt on iouring.
+    uint8_t buf[256];
+    iovec iov;
+    iov.iov_base = buf;
+    iov.iov_len = sizeof(buf);
+    server_socket_->ReadSome(&iov, 1);
+  });
+
+  auto write_res = proactor_->Await([&] {
+    ThisFiber::Yield();
+    uint8_t buf[16] = {0};
+
+    VLOG(1) << "Writing to client";
+    return server_socket_->Write(buf);
+  });
+
+  ASSERT_FALSE(write_res) << write_res;
+  LOG(INFO) << "Finished";
+  client_fb.Join();
+  proactor_->Await([&] { std::ignore = client_sock->Close(); });
+  server_read_fb.Join();
+}
+
+class AsyncTlsSocketTest : public testing::TestWithParam<string_view> {
+ protected:
+  void SetUp() final;
+  void TearDown() final;
+
+  static void SetUpTestCase() {
+    testing::FLAGS_gtest_death_test_style = "threadsafe";
+  }
+
+  using IoResult = int;
+
+  virtual void HandleRequest() {
+    uint8_t buf[16];
+    auto res = tls_socket_->Recv(buf);
+    EXPECT_TRUE(res.has_value());
+    EXPECT_TRUE(res.value() == 16);
+
+    auto write_res = tls_socket_->Write(buf);
+    EXPECT_FALSE(write_res);
+  }
+
+  unique_ptr<ProactorBase> proactor_;
+  thread proactor_thread_;
+  unique_ptr<FiberSocketBase> listen_socket_;
+  unique_ptr<FiberSocketBase> conn_socket_;
+  unique_ptr<tls::TlsSocket> tls_socket_;
+  SSL_CTX* ssl_ctx_;
+
+  uint16_t listen_port_ = 0;
+  Fiber accept_fb_;
+  Fiber conn_fb_;
+  std::error_code accept_ec_;
+  FiberSocketBase::endpoint_type listen_ep_;
+  uint32_t conn_sock_err_mask_ = 0;
+};
+
+INSTANTIATE_TEST_SUITE_P(Engines, AsyncTlsSocketTest,
+                         testing::Values("epoll"
+#ifdef __linux__
+                                         ,
+                                         "uring"
+#endif
+                                         ),
+                         [](const auto& info) { return string(info.param); });
+
+void AsyncTlsSocketTest::SetUp() {
+#if __linux__
+  bool use_uring = GetParam() == "uring";
+  ProactorBase* proactor = nullptr;
+  if (use_uring)
+    proactor = new UringProactor;
+  else
+    proactor = new EpollProactor;
+#else
+  ProactorBase* proactor = new EpollProactor;
+#endif
+
+  proactor_thread_ = thread{[proactor] {
+    InitProactor(proactor);
+    proactor->Run();
+  }};
+
+  proactor_.reset(proactor);
+
+  error_code ec = proactor_->AwaitBrief([&] {
+    listen_socket_.reset(proactor_->CreateSocket());
+    return listen_socket_->Listen(0, 0);
+  });
+
+  CHECK(!ec);
+  listen_ep_ = listen_socket_->LocalEndpoint();
+  std::string name("accept");
+  Fiber::Opts opts{.name = name, .stack_size = 128 * 1024};
+
+  accept_fb_ = proactor_->LaunchFiber(opts, [this] {
+    auto accept_res = listen_socket_->Accept();
+    VLOG_IF(1, !accept_res) << "Accept res: " << accept_res.error();
+
+    if (accept_res) {
+      VLOG(1) << "Accepted connection " << *accept_res;
+      FiberSocketBase* sock = *accept_res;
+      conn_socket_.reset(sock);
+      conn_socket_->SetProactor(proactor_.get());
+      conn_socket_->RegisterOnErrorCb([this](uint32_t mask) {
+        LOG(INFO) << "Error mask: " << mask;
+        conn_sock_err_mask_ = mask;
+      });
+      tls_socket_ = std::make_unique<tls::TlsSocket>(conn_socket_.release());
+      ssl_ctx_ = CreateSslCntx(SERVER);
+      tls_socket_->InitSSL(ssl_ctx_);
+      tls_socket_->Accept();
+
+      conn_fb_ = proactor_->LaunchFiber([this]() { HandleRequest(); });
+    } else {
+      accept_ec_ = accept_res.error();
+    }
+  });
+}
+
+void AsyncTlsSocketTest::TearDown() {
+  VLOG(1) << "TearDown";
+
+  proactor_->Await([&] {
+    std::ignore = listen_socket_->Shutdown(SHUT_RDWR);
+    CHECK(!conn_socket_);
+    tls_socket_->CancelOnErrorCb();
+    std::ignore = tls_socket_->Close();
+  });
+
+  conn_fb_.JoinIfNeeded();
+  accept_fb_.JoinIfNeeded();
+
+  proactor_->Await([&] { std::ignore = listen_socket_->Close(); });
+
+  proactor_->Stop();
+  proactor_thread_.join();
+  proactor_.reset();
+
+  SSL_CTX_free(ssl_ctx_);
+}
+
+TEST_P(AsyncTlsSocketTest, AsyncRW) {
+  unique_ptr tls_sock = std::make_unique<tls::TlsSocket>(proactor_->CreateSocket());
+  SSL_CTX* ssl_ctx = CreateSslCntx(CLIENT);
+  tls_sock->InitSSL(ssl_ctx);
+
+  proactor_->Await([&] {
+    ThisFiber::SetName("ConnectFb");
+
+    error_code ec = tls_sock->Connect(listen_ep_);
+    EXPECT_FALSE(ec);
+    uint8_t res[16];
+    std::fill(std::begin(res), std::end(res), uint8_t(120));
+    {
+      Done done;
+      iovec v{.iov_base = &res, .iov_len = 16};
+
+      tls_sock->AsyncWriteSome(&v, 1, [done](auto result) mutable {
+        EXPECT_TRUE(result.has_value());
+        EXPECT_EQ(*result, 16);
+        done.Notify();
+      });
+
+      done.Wait();
+    }
+    {
+      uint8_t buf[16];
+      Done done;
+      iovec v{.iov_base = &buf, .iov_len = 16};
+      tls_sock->AsyncReadSome(&v, 1, [done](auto result) mutable {
+        EXPECT_TRUE(result.has_value());
+        EXPECT_EQ(*result, 16);
+        done.Notify();
+      });
+
+      done.Wait();
+
+      EXPECT_EQ(memcmp(begin(res), begin(buf), 16), 0);
+    }
+
+    VLOG(1) << "closing client sock " << tls_sock->native_handle();
+    std::ignore = tls_sock->Close();
+    accept_fb_.Join();
+    VLOG(1) << "After join";
+    ASSERT_FALSE(ec) << ec.message();
+    ASSERT_FALSE(accept_ec_);
+  });
+  SSL_CTX_free(ssl_ctx);
+}
+
+class AsyncTlsSocketNeedWrite : public AsyncTlsSocketTest {
+  virtual void HandleRequest() {
+    Done done;
+    // Without handling NEED_WRITE in AsyncReq::CompleteAsyncReq we would deadlock here
+    uint8_t res[256];
+    iovec v{.iov_base = &res, .iov_len = 256};
+    tls_socket_->__DebugForceNeedWriteOnAsyncRead(&v, 1, [&](auto res) { done.Notify(); });
+
+    done.Wait();
+    done.Reset();
+
+    tls_socket_->__DebugForceNeedWriteOnAsyncWrite(&v, 1, [&](auto res) { done.Notify(); });
+    done.Wait();
+  }
+};
+
+// TODO once we fix epoll AsyncRead from blocking to nonblocking investiage why it fails on mac,
+// For now also disable this on mac altogether.
+#ifdef __linux__
+
+INSTANTIATE_TEST_SUITE_P(Engines, AsyncTlsSocketNeedWrite, testing::Values("epoll", "uring"),
+                         [](const auto& info) { return string(info.param); });
+
+TEST_P(AsyncTlsSocketNeedWrite, AsyncReadNeedWrite) {
+  unique_ptr tls_sock = std::make_unique<tls::TlsSocket>(proactor_->CreateSocket());
+  SSL_CTX* ssl_ctx = CreateSslCntx(CLIENT);
+  tls_sock->InitSSL(ssl_ctx);
+
+  proactor_->Await([&] {
+    error_code ec = tls_sock->Connect(listen_ep_);
+    EXPECT_FALSE(ec);
+    uint8_t res[256];
+    std::fill(std::begin(res), std::end(res), uint8_t(120));
+    {
+      VLOG(1) << "Before writesome";
+
+      Done done;
+      iovec v{.iov_base = &res, .iov_len = 256};
+
+      for(size_t i = 0; i < 2; ++i) {
+        tls_sock->AsyncWrite(&v, 1, [&](auto result) mutable {
+          EXPECT_FALSE(result);
+          done.Notify();
+        });
+
+        done.Wait();
+        done.Reset();
+      }
+
+      // Write it again to simulate NEED_READ_AND_MAYBE_WRITE in __DebugForceNeedWriteOnAsyncWrite
+      tls_sock->AsyncWrite(&v, 1, [&](auto result) mutable {
+        EXPECT_FALSE(result);
+        done.Notify();
+      });
+
+      done.Wait();
+      done.Reset();
+
+      uint8_t buf[256] = {1};
+      v.iov_base = &buf;
+      v.iov_len = 256;
+      tls_sock->AsyncRead(&v, 1, [&](auto result) mutable {
+        EXPECT_FALSE(result);
+        done.Notify();
+      });
+
+      done.Wait();
+      EXPECT_EQ(memcmp(begin(res), begin(buf), 256), 0);
+    }
+    VLOG(1) << "closing client sock " << tls_sock->native_handle();
+    std::ignore = tls_sock->Close();
+    accept_fb_.Join();
+    VLOG(1) << "After join";
+    ASSERT_FALSE(ec) << ec.message();
+    ASSERT_FALSE(accept_ec_);
+  });
+  SSL_CTX_free(ssl_ctx);
+}
+
+#endif
+
+class AsyncTlsSocketTestPartialRW : public AsyncTlsSocketTest {
+  virtual void HandleRequest() {
+    uint8_t buf[payload_sz_];
+    auto res = tls_socket_->ReadAtLeast(buf, payload_sz_);
+    EXPECT_TRUE(res.has_value());
+    EXPECT_TRUE(res.value() == payload_sz_) << res.value();
+
+    absl::Span<const uint8_t> partial_write(buf, payload_sz_ / 2);
+    // We split the write to two small ones.
+    auto write_res = tls_socket_->Write(partial_write);
+    EXPECT_FALSE(write_res);
+    write_res = tls_socket_->Write(partial_write);
+    EXPECT_FALSE(write_res);
+  }
+
+ public:
+  static constexpr size_t payload_sz_ = 32768;
+};
+
+INSTANTIATE_TEST_SUITE_P(Engines, AsyncTlsSocketTestPartialRW,
+                         testing::Values("epoll"
+#ifdef __linux__
+                                         ,
+                                         "uring"
+#endif
+                                         ),
+                         [](const auto& info) { return string(info.param); });
+
+TEST_P(AsyncTlsSocketTestPartialRW, PartialAsyncReadWrite) {
+  unique_ptr tls_sock = std::make_unique<tls::TlsSocket>(proactor_->CreateSocket());
+  SSL_CTX* ssl_ctx = CreateSslCntx(CLIENT);
+  tls_sock->InitSSL(ssl_ctx);
+
+  std::string name = "main stack";
+  Fiber::Opts opts{.name = name, .stack_size = 128 * 1024};
+  proactor_->Await(
+      [&] {
+        ThisFiber::SetName("ConnectFb");
+
+        LOG(INFO) << "Connecting to " << listen_ep_;
+        error_code ec = tls_sock->Connect(listen_ep_);
+        EXPECT_FALSE(ec);
+        uint8_t res[payload_sz_];
+        std::fill(std::begin(res), std::end(res), uint8_t(120));
+        {
+          VLOG(1) << "Before writesome";
+
+          Done done;
+          iovec v{.iov_base = &res, .iov_len = payload_sz_};
+
+          tls_sock->AsyncWrite(&v, 1, [&](auto result) mutable {
+            EXPECT_FALSE(result);
+            done.Notify();
+          });
+
+          done.Wait();
+        }
+        {
+          uint8_t buf[payload_sz_];
+          Done done;
+          iovec v{.iov_base = &buf, .iov_len = payload_sz_};
+
+          tls_sock->AsyncRead(&v, 1, [&](auto result) mutable {
+            EXPECT_FALSE(result);
+            done.Notify();
+          });
+
+          done.Wait();
+
+          EXPECT_EQ(memcmp(begin(res), begin(buf), payload_sz_), 0);
+        }
+
+        VLOG(1) << "closing client sock " << tls_sock->native_handle();
+        std::ignore = tls_sock->Close();
+        accept_fb_.Join();
+        VLOG(1) << "After join";
+        ASSERT_FALSE(ec) << ec.message();
+        ASSERT_FALSE(accept_ec_);
+      },
+      opts);
+  SSL_CTX_free(ssl_ctx);
+}
+
+class AsyncTlsSocketRenegotiate : public AsyncTlsSocketTest {
+  virtual void HandleRequest() {
+    uint8_t buf[payload_sz_];
+    auto res = tls_socket_->ReadAtLeast(buf, payload_sz_);
+    EXPECT_TRUE(res.has_value());
+    EXPECT_TRUE(res.value() == payload_sz_) << res.value();
+
+    absl::Span<const uint8_t> partial_write(buf, payload_sz_ / 2);
+    // We split the write to two small ones.
+    auto write_res = tls_socket_->Write(partial_write);
+    EXPECT_FALSE(write_res);
+    write_res = tls_socket_->Write(partial_write);
+    EXPECT_FALSE(write_res);
+  }
+
+  tls::TlsSocket* Handle() {
+    return tls_socket_.get();
+  }
+
+ public:
+  static constexpr size_t payload_sz_ = 32768;
+};
+
+// TODO once we fix epoll AsyncRead from blocking to nonblocking, we should add it here as well
+// For now also disable this on mac since there is no iouring on mac
+#ifdef __linux__
+
+INSTANTIATE_TEST_SUITE_P(Engines, AsyncTlsSocketRenegotiate, testing::Values("uring"),
+                         [](const auto& info) { return string(info.param); });
+
+TEST_P(AsyncTlsSocketRenegotiate, Renegotiate) {
+  unique_ptr tls_sock = std::make_unique<tls::TlsSocket>(proactor_->CreateSocket());
+  SSL_CTX* ssl_ctx = CreateSslCntx(CLIENT);
+  tls_sock->InitSSL(ssl_ctx);
+
+  std::string name = "main stack";
+  Fiber::Opts opts{.name = name, .stack_size = 128 * 1024};
+
+  proactor_->Await(
+      [&] {
+        ThisFiber::SetName("ConnectFb");
+
+        error_code ec = tls_sock->Connect(listen_ep_);
+        EXPECT_FALSE(ec);
+
+        uint8_t send_buf[payload_sz_];
+        uint8_t res[payload_sz_];
+        std::fill(std::begin(send_buf), std::end(send_buf), uint8_t(120));
+        {
+          Done done_read, done_write;
+          iovec send_vec{.iov_base = &send_buf, .iov_len = payload_sz_};
+          iovec read_vec{.iov_base = &res, .iov_len = payload_sz_};
+
+          // We don't need to call ssl_renegotiate here, the first read will also negotiate the
+          // protocol
+          tls_sock->AsyncRead(&read_vec, 1, [&](auto result) mutable {
+            EXPECT_FALSE(result);
+            done_read.Notify();
+          });
+
+          // Here AsyncWrite will resume later since write_in_progress bit is set
+          tls_sock->AsyncWrite(&send_vec, 1, [&](auto result) mutable {
+            EXPECT_FALSE(result);
+            done_write.Notify();
+          });
+
+          done_write.Wait();
+          done_read.Wait();
+          EXPECT_EQ(memcmp(begin(res), begin(send_buf), payload_sz_), 0);
+        }
+
+        VLOG(1) << "closing client sock " << tls_sock->native_handle();
+        std::ignore = tls_sock->Close();
+        accept_fb_.Join();
+        VLOG(1) << "After join";
+        ASSERT_FALSE(ec) << ec.message();
+        ASSERT_FALSE(accept_ec_);
+      },
+      opts);
+  SSL_CTX_free(ssl_ctx);
+}
+
+#endif
+
+}  // namespace fb2
+}  // namespace util
